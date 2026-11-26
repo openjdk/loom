@@ -464,6 +464,8 @@ sun/security/pkcs11/sslecc/ClientJSSEServerJSSE.java            8316183 linux-pp
 
 javax/sound/sampled/Clip/Drain/ClipDrain.java          7062792 generic-all
 
+javax/sound/midi/Soundbanks/ExtraCharInSoundbank.java  8385495 linux-all
+
 ############################################################################
 
 # jdk_imageio
