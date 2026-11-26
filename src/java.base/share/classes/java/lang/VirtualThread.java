@@ -67,7 +67,7 @@ final class VirtualThread extends BaseVirtualThread {
     private static final Unsafe U = Unsafe.getUnsafe();
     private static final ContinuationScope VTHREAD_SCOPE = new ContinuationScope("VirtualThreads");
 
-    private static final VirtualThreadScheduler BUILTIN_SCHEDULER;
+    private static final BuiltinScheduler BUILTIN_SCHEDULER;
     private static final VirtualThreadScheduler DEFAULT_SCHEDULER;
     private static final VirtualThreadScheduler EXTERNAL_VIEW;
     private static final boolean USE_STPE;
@@ -75,7 +75,7 @@ final class VirtualThread extends BaseVirtualThread {
         // experimental
         String propValue = System.getProperty("jdk.virtualThreadScheduler.implClass");
         if (propValue != null) {
-            VirtualThreadScheduler builtinScheduler = createBuiltinScheduler(true);
+            BuiltinScheduler builtinScheduler = createBuiltinScheduler(true);
             VirtualThreadScheduler externalView = createExternalView(builtinScheduler);
             VirtualThreadScheduler defaultScheduler = loadCustomScheduler(externalView, propValue);
             BUILTIN_SCHEDULER = builtinScheduler;
@@ -117,6 +117,7 @@ final class VirtualThread extends BaseVirtualThread {
      * UNPARKED -> RUNNING         // continue execution after park
      *
      *  PARKING -> RUNNING         // cont.yield failed, need to park on carrier
+     *                             // (tryPark: the caller waits another way)
      *  RUNNING -> PINNED          // park on carrier
      *   PINNED -> RUNNING         // unparked, continue execution on same carrier
      *
@@ -125,6 +126,7 @@ final class VirtualThread extends BaseVirtualThread {
      *  TIMED_PARKED -> UNPARKED        // unparked, may be scheduled to continue
      *
      * TIMED_PARKING -> RUNNING         // cont.yield failed, need to park on carrier
+     *                                  // (tryPark: the caller waits another way)
      *       RUNNING -> TIMED_PINNED    // park on carrier
      *  TIMED_PINNED -> RUNNING         // unparked, continue execution on same carrier
      *
@@ -267,7 +269,7 @@ final class VirtualThread extends BaseVirtualThread {
         this.cont = new VThreadContinuation(this, task);
 
         if (scheduler == BUILTIN_SCHEDULER) {
-            this.runContinuation = new VThreadTask(this);
+            this.runContinuation = BUILTIN_SCHEDULER.newTask(this);
         } else {
             this.runContinuation = new CustomVThreadTask(this, preferredCarrier);
         }
@@ -288,6 +290,13 @@ final class VirtualThread extends BaseVirtualThread {
         @Override
         public final void run() {
             vthread.runContinuation();;
+        }
+        /**
+         * Whether the thread is unmounted after Thread.yield and not yet continued.
+         * Exact only inside the built-in scheduler's onContinue for this task.
+         */
+        final boolean isYielded() {
+            return vthread.state() == YIELDED;
         }
         @Override
         public Thread preferredCarrier() {
@@ -311,6 +320,9 @@ final class VirtualThread extends BaseVirtualThread {
                 MhUtil.findVarHandle(MethodHandles.lookup(), "att", Object.class);
         private final Thread preferredCarrier;
         private volatile Object att;
+        // per-thread state of the built-in scheduler, when the custom scheduler
+        // delegates this task to it (through the external view)
+        Object builtinState;
         CustomVThreadTask(VirtualThread vthread, Thread preferredCarrier) {
             super(vthread);
             this.preferredCarrier = preferredCarrier;
@@ -874,6 +886,41 @@ final class VirtualThread extends BaseVirtualThread {
     }
 
     /**
+     * Parks as {@link #park()} (nanos <= 0) or {@link #parkNanos(long)} do when this
+     * thread can unmount. If it cannot (pinned, or an OutOfMemoryError when yielding),
+     * it does not park on its carrier: it returns false, with the permit and the
+     * interrupt status untouched, for the caller to wait another way.
+     * @return false if the thread did not park because it could not unmount
+     */
+    boolean tryPark(long nanos) {
+        assert Thread.currentThread() == this;
+
+        // complete immediately if parking permit available or interrupted
+        if (getAndSetParkPermit(false) || interrupted)
+            return true;
+
+        boolean yielded = false;
+        if (nanos > 0) {
+            timeout = nanos;
+            setState(TIMED_PARKING);
+        } else {
+            setState(PARKING);
+        }
+        try {
+            yielded = yieldContinuation();
+        } catch (OutOfMemoryError e) {
+            // not parked
+        } finally {
+            assert (Thread.currentThread() == this) && (yielded == (state() == RUNNING));
+            if (!yielded) {
+                assert state() == ((nanos > 0) ? TIMED_PARKING : PARKING);
+                setState(RUNNING);
+            }
+        }
+        return yielded;
+    }
+
+    /**
      * Parks up to the given waiting time or until unparked or interrupted.
      * If already unparked then the parking permit is consumed and this method
      * completes immediately (meaning it doesn't yield). It also completes immediately
@@ -953,7 +1000,7 @@ final class VirtualThread extends BaseVirtualThread {
      * with the same name, but different ID, to events recorded by the VM.
      */
     @Hidden
-    private static native void postPinnedEvent(String op);
+    static native void postPinnedEvent(String op);
 
     /**
      * Re-enables this virtual thread for scheduling. If this virtual thread is parked
@@ -1461,10 +1508,10 @@ final class VirtualThread extends BaseVirtualThread {
     }
 
     /**
-     * Creates the built-in ForkJoinPool scheduler.
+     * Creates the built-in scheduler.
      * @param wrapped true if wrapped by a custom default scheduler
      */
-    private static VirtualThreadScheduler createBuiltinScheduler(boolean wrapped) {
+    private static BuiltinScheduler createBuiltinScheduler(boolean wrapped) {
         int parallelism, maxPoolSize, minRunnable;
         String parallelismValue = System.getProperty("jdk.virtualThreadScheduler.parallelism");
         String maxPoolSizeValue = System.getProperty("jdk.virtualThreadScheduler.maxPoolSize");
@@ -1484,6 +1531,10 @@ final class VirtualThread extends BaseVirtualThread {
             minRunnable = Integer.parseInt(minRunnableValue);
         } else {
             minRunnable = Integer.max(parallelism / 2, 1);
+        }
+        if (Boolean.getBoolean("jdk.virtualThreadScheduler.useMpsc")) {
+            System.err.println("WARNING: Using experimental MPSC virtual thread scheduler");
+            return new MpscVirtualThreadScheduler(parallelism, maxPoolSize);
         }
         ForkJoinWorkerThreadFactory factory;
         if (wrapped) {
@@ -1506,10 +1557,23 @@ final class VirtualThread extends BaseVirtualThread {
     }
 
     /**
+     * A built-in scheduler. Besides the scheduler callbacks, it creates the task of each
+     * virtual thread it schedules, so that it can keep per-thread state there.
+     */
+    interface BuiltinScheduler extends VirtualThreadScheduler {
+        /**
+         * Creates the task of a new virtual thread scheduled by this scheduler.
+         */
+        default VThreadTask newTask(VirtualThread vthread) {
+            return new VThreadTask(vthread);
+        }
+    }
+
+    /**
      * The built-in ForkJoinPool scheduler.
      */
     private static class BuiltinForkJoinPoolScheduler
-            extends ForkJoinPool implements VirtualThreadScheduler {
+            extends ForkJoinPool implements BuiltinScheduler {
 
         BuiltinForkJoinPoolScheduler(int parallelism,
                                      int maxPoolSize,
