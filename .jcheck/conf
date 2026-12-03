@@ -2,7 +2,7 @@
 project=loom
 repository=loom
 jbs=JDK
-version=28
+version=29
 
 [checks]
 error=author,committer,whitespace
