@@ -51,6 +51,8 @@ import jdk.internal.vm.ContinuationScope;
 import jdk.internal.vm.StackableScope;
 import jdk.internal.vm.ThreadContainer;
 import jdk.internal.vm.ThreadContainers;
+import jdk.internal.access.JavaUtilConcurrentFJPAccess;
+import jdk.internal.access.SharedSecrets;
 import jdk.internal.vm.annotation.ChangesCurrentThread;
 import jdk.internal.vm.annotation.Hidden;
 import jdk.internal.vm.annotation.IntrinsicCandidate;
@@ -65,9 +67,10 @@ import static java.util.concurrent.TimeUnit.*;
  */
 final class VirtualThread extends BaseVirtualThread {
     private static final Unsafe U = Unsafe.getUnsafe();
+    private static final JavaUtilConcurrentFJPAccess FJP_ACCESS = SharedSecrets.getJavaUtilConcurrentFJPAccess();
     private static final ContinuationScope VTHREAD_SCOPE = new ContinuationScope("VirtualThreads");
 
-    private static final VirtualThreadScheduler BUILTIN_SCHEDULER;
+    private static final BuiltinForkJoinPoolScheduler BUILTIN_SCHEDULER;
     private static final VirtualThreadScheduler DEFAULT_SCHEDULER;
     private static final VirtualThreadScheduler EXTERNAL_VIEW;
     private static final boolean USE_STPE;
@@ -75,14 +78,14 @@ final class VirtualThread extends BaseVirtualThread {
         // experimental
         String propValue = System.getProperty("jdk.virtualThreadScheduler.implClass");
         if (propValue != null) {
-            VirtualThreadScheduler builtinScheduler = createBuiltinScheduler(true);
+            BuiltinForkJoinPoolScheduler builtinScheduler = createBuiltinScheduler(true);
             VirtualThreadScheduler externalView = createExternalView(builtinScheduler);
             VirtualThreadScheduler defaultScheduler = loadCustomScheduler(externalView, propValue);
             BUILTIN_SCHEDULER = builtinScheduler;
             DEFAULT_SCHEDULER = defaultScheduler;
             EXTERNAL_VIEW = externalView;
         } else {
-            var builtinScheduler = createBuiltinScheduler(false);
+            BuiltinForkJoinPoolScheduler builtinScheduler = createBuiltinScheduler(false);
             BUILTIN_SCHEDULER = builtinScheduler;
             DEFAULT_SCHEDULER = builtinScheduler;
             EXTERNAL_VIEW = createExternalView(builtinScheduler);
@@ -414,30 +417,52 @@ final class VirtualThread extends BaseVirtualThread {
     }
 
     /**
-     * Submits the runContinuation task to the scheduler. For the built-in scheduler,
-     * the task will be pushed to the local queue if possible, otherwise it will be
-     * pushed to an external submission queue.
+     * Submits the runContinuation task to the scheduler. If invoked from a virtual
+     * thread then it must be pinned to its carrier. For the built-in scheduler, when
+     * invoked on a carrier or virtual thread, the task is pushed to a local or external
+     * queue based on an estimate of the carrier's surplus of locally queued tasks over
+     * potential stealing workers (see ForkJoinPool.getSurplusQueuedTaskCount).
+     * @throws RejectedExecutionException
+     * @throws OutOfMemoryError
+     */
+    private void pinnedSubmit() {
+        if (scheduler == BUILTIN_SCHEDULER) {
+            if (currentCarrierThread() instanceof CarrierThread
+                    && FJP_ACCESS.getSurplusQueuedTaskCount() > 3) {
+                BUILTIN_SCHEDULER.externalSubmit(ForkJoinTask.adapt(runContinuation));
+            } else {
+                BUILTIN_SCHEDULER.submit(ForkJoinTask.adapt(runContinuation));
+            }
+        } else {
+            scheduler.onContinue(runContinuation);
+        }
+    }
+
+    /**
+     * Submits the virtual thread's task to the scheduler. For the built-in scheduler,
+     * the task is pushed to a local queue or external queue.
      * @param retryOnOOME true to retry indefinitely if OutOfMemoryError is thrown
      * @throws RejectedExecutionException
+     * @throws OutOfMemoryError if retryOnOOME is false and out of memory occurs
      */
     private void submitRunContinuation(boolean retryOnOOME) {
         boolean done = false;
         while (!done) {
             try {
                 // Pin the continuation to prevent the virtual thread from unmounting
-                // when submitting a task. For the default scheduler this ensures that
+                // when submitting a task. For the built-in scheduler this ensures that
                 // the carrier doesn't change when pushing a task. For other schedulers
                 // it avoids deadlock that could arise due to carriers and virtual
                 // threads contending for a lock.
                 if (currentThread().isVirtual()) {
                     Continuation.pin();
                     try {
-                        scheduler.onContinue(runContinuation);
+                        pinnedSubmit();
                     } finally {
                         Continuation.unpin();
                     }
                 } else {
-                    scheduler.onContinue(runContinuation);
+                    pinnedSubmit();
                 }
                 done = true;
             } catch (RejectedExecutionException ree) {
@@ -454,10 +479,9 @@ final class VirtualThread extends BaseVirtualThread {
     }
 
     /**
-     * Submits the runContinuation task to the scheduler. For the default scheduler,
-     * and calling it on a worker thread, the task will be pushed to the local queue,
-     * otherwise it will be pushed to an external submission queue.
-     * If OutOfMemoryError is thrown then the submit will be retried until it succeeds.
+     * Submits the virtual thread's task to the scheduler. For the built-in scheduler,
+     * the task is pushed to a local queue or external queue. If OutOfMemoryError is
+     * thrown when submitting then it will retry until it succeeds.
      * @throws RejectedExecutionException
      */
     private void submitRunContinuation() {
@@ -465,18 +489,19 @@ final class VirtualThread extends BaseVirtualThread {
     }
 
     /**
-     * Invoked from a carrier thread to lazy submit the runContinuation task to the
-     * carrier's local queue if the queue is empty. If not empty, or invoked by a thread
-     * for a custom scheduler, then it just submits the task to the scheduler.
-     * If OutOfMemoryError is thrown then the submit will be retried until it succeeds.
+     * For the built-on scheduler, when invoked on a carrier thread, lazily submits
+     * the runContinuation task when the carrier's local queue is empty. Otherwise,
+     * just submits the task to the scheduler. If OutOfMemoryError is thrown when
+     * submitting then it will retry until it succeeds.
      * @throws RejectedExecutionException
      * @see ForkJoinPool#lazySubmit(ForkJoinTask)
      */
     private void lazySubmitRunContinuation() {
-        assert !currentThread().isVirtual();
-        if (currentThread() instanceof CarrierThread ct && ct.getQueuedTaskCount() == 0) {
+        if (scheduler == BUILTIN_SCHEDULER
+                && currentThread() instanceof CarrierThread ct
+                && ct.getQueuedTaskCount() == 0) {
             try {
-                ct.getPool().lazySubmit(ForkJoinTask.adapt(runContinuation));
+                BUILTIN_SCHEDULER.lazySubmit(ForkJoinTask.adapt(runContinuation));
             } catch (RejectedExecutionException ree) {
                 submitFailed(ree);
                 throw ree;
@@ -489,18 +514,18 @@ final class VirtualThread extends BaseVirtualThread {
     }
 
     /**
-     * Invoked from a carrier thread to externally submit the runContinuation task to the
-     * scheduler. If invoked by a thread for a custom scheduler, then it just submits the
-     * task to the scheduler.
-     * If OutOfMemoryError is thrown then the submit will be retried until it succeeds.
+     * For the built-in scheduler, when invoked on a carrier thread, submits the
+     * runContinuation task to a random external queue. Otherwise, just submits the
+     * task to the scheduler. If OutOfMemoryError is thrown when submitting then it
+     * will retry until it succeeds.
      * @throws RejectedExecutionException
-     * @see ForkJoinPool#externalSubmit(ForkJoinTask)
      */
-    private void externalSubmitRunContinuation() {
-        assert !currentThread().isVirtual();
-        if (currentThread() instanceof CarrierThread ct) {
+    private void randomSubmitRunContinuation() {
+        if (scheduler == BUILTIN_SCHEDULER && currentThread() instanceof CarrierThread) {
             try {
-                ct.getPool().externalSubmit(ForkJoinTask.adapt(runContinuation));
+                FJP_ACCESS.randomSubmit(BUILTIN_SCHEDULER,
+                                        ForkJoinTask.adapt(runContinuation),
+                                        /*lazy*/ false);
             } catch (RejectedExecutionException ree) {
                 submitFailed(ree);
                 throw ree;
@@ -663,9 +688,9 @@ final class VirtualThread extends BaseVirtualThread {
         if (s == YIELDING) {
             setState(YIELDED);
 
-            // external submit if there are no tasks in the local task queue
+            // random submit if there are no tasks in the local task queue
             if (currentThread() instanceof CarrierThread ct && ct.getQueuedTaskCount() == 0) {
-                externalSubmitRunContinuation();
+                randomSubmitRunContinuation();
             } else {
                 submitRunContinuation();
             }
@@ -790,19 +815,12 @@ final class VirtualThread extends BaseVirtualThread {
             // scoped values may be inherited
             inheritScopedValueBindings(container);
 
-            // submit task to schedule
+            // submit task to run thread
             try {
                 if (currentThread().isVirtual()) {
                     Continuation.pin();
                     try {
-                        if (scheduler == BUILTIN_SCHEDULER
-                                && currentCarrierThread() instanceof CarrierThread ct) {
-                            ForkJoinPool pool = ct.getPool();
-                            ForkJoinTask<?> task = ForkJoinTask.adapt(runContinuation);
-                            pool.externalSubmit(task);
-                        } else {
-                            scheduler.onStart(runContinuation);
-                        }
+                        scheduler.onStart(runContinuation);
                     } finally {
                         Continuation.unpin();
                     }
@@ -968,26 +986,11 @@ final class VirtualThread extends BaseVirtualThread {
 
             // unparked while parked
             if ((s == PARKED || s == TIMED_PARKED) && compareAndSetState(s, UNPARKED)) {
-
-                if (lazySubmit && currentThread().isVirtual()) {
-                    Continuation.pin();
-                    try {
-                        if (scheduler == BUILTIN_SCHEDULER
-                                && currentCarrierThread() instanceof CarrierThread ct) {
-                            ct.getPool().lazySubmit(ForkJoinTask.adapt(runContinuation));
-                            return;
-                        }
-                    } catch (RejectedExecutionException ree) {
-                        submitFailed(ree);
-                        throw ree;
-                    } catch (OutOfMemoryError e) {
-                        // fall-though
-                    } finally {
-                        Continuation.unpin();
-                    }
+                if (lazySubmit) {
+                    lazySubmitRunContinuation();
+                } else {
+                    submitRunContinuation();
                 }
-
-                submitRunContinuation();
                 return;
             }
 
@@ -1325,6 +1328,7 @@ final class VirtualThread extends BaseVirtualThread {
 
     /**
      * Returns the lock object to synchronize on when accessing carrierThread.
+     * Returns the lock object to synchronize on when accessing carrierThread.
      * The lock prevents carrierThread from being reset to null during unmount.
      */
     private Object carrierThreadAccessLock() {
@@ -1464,7 +1468,7 @@ final class VirtualThread extends BaseVirtualThread {
      * Creates the built-in ForkJoinPool scheduler.
      * @param wrapped true if wrapped by a custom default scheduler
      */
-    private static VirtualThreadScheduler createBuiltinScheduler(boolean wrapped) {
+    private static BuiltinForkJoinPoolScheduler createBuiltinScheduler(boolean wrapped) {
         int parallelism, maxPoolSize, minRunnable;
         String parallelismValue = System.getProperty("jdk.virtualThreadScheduler.parallelism");
         String maxPoolSizeValue = System.getProperty("jdk.virtualThreadScheduler.maxPoolSize");
@@ -1523,12 +1527,12 @@ final class VirtualThread extends BaseVirtualThread {
 
         @Override
         public void onStart(VirtualThreadTask task) {
-            execute(ForkJoinTask.adapt(task));
+            externalSubmit(ForkJoinTask.adapt(task));
         }
 
         @Override
         public void onContinue(VirtualThreadTask task) {
-            execute(ForkJoinTask.adapt(task));
+            submit(ForkJoinTask.adapt(task));
         }
 
         @Override
