@@ -26,9 +26,12 @@ package jdk.internal.vm;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.IntStream;
 import jdk.internal.access.JavaLangAccess;
 import jdk.internal.access.SharedSecrets;
+import sun.nio.ch.LocalPoller;
+import sun.nio.ch.LocalPollers;
 import sun.nio.ch.Poller;
 
 /**
@@ -94,6 +97,36 @@ public class JcmdVThreadCommands {
                                 .append(writePollers.get(i))
                                 .append(System.lineSeparator()));
 
+        if (MpscScheduler.enabled()) {
+            printLocalPollers(sb);
+        }
+
         return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Prints the carrier-local pollers of the MPSC scheduler, if it has any.
+     */
+    private static void printLocalPollers(StringBuilder sb) {
+        List<LocalPoller.Carrier> carriers = LocalPollers.owners();
+        if (!carriers.isEmpty()) {
+            // break
+            sb.append(System.lineSeparator());
+
+            sb.append("Carrier-local read I/O pollers:");
+            sb.append(System.lineSeparator());
+            IntStream.range(0, carriers.size())
+                    .forEach(i -> {
+                        LocalPoller poller = carriers.get(i).localPoller();
+                        sb.append('[')
+                          .append(i)
+                          .append("] ")
+                          .append(String.format("%s [registered = %d, owner = %s]",
+                                  Objects.toIdentityString(poller),
+                                  poller.registrations(),
+                                  carriers.get(i)))
+                          .append(System.lineSeparator());
+                    });
+        }
     }
 }

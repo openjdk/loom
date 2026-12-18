@@ -62,6 +62,7 @@ import jdk.internal.javac.Restricted;
 import jdk.internal.loader.NativeLibraries;
 import jdk.internal.logger.LoggerFinderLoader.TemporaryLoggerFinder;
 import jdk.internal.misc.Blocker;
+import jdk.internal.misc.NoWaitWrite;
 import jdk.internal.misc.CarrierThreadLocal;
 import jdk.internal.util.StaticProperty;
 import jdk.internal.module.ModuleBootstrap;
@@ -77,6 +78,7 @@ import jdk.internal.misc.VM;
 import jdk.internal.util.SystemProps;
 import jdk.internal.vm.Continuation;
 import jdk.internal.vm.ContinuationScope;
+import jdk.internal.vm.MpscScheduler;
 import jdk.internal.vm.StackableScope;
 import jdk.internal.vm.ThreadContainer;
 import jdk.internal.vm.annotation.IntrinsicCandidate;
@@ -1822,9 +1824,10 @@ public final class System {
 
         lineSeparator = props.getProperty("line.separator");
 
-        FileInputStream fdIn = new In(FileDescriptor.in);
-        FileOutputStream fdOut = new Out(FileDescriptor.out);
-        FileOutputStream fdErr = new Out(FileDescriptor.err);
+        boolean mpsc = MpscScheduler.enabled();
+        FileInputStream fdIn = mpsc ? new MpscIn(FileDescriptor.in) : new In(FileDescriptor.in);
+        FileOutputStream fdOut = mpsc ? new MpscOut(FileDescriptor.out) : new Out(FileDescriptor.out);
+        FileOutputStream fdErr = mpsc ? new MpscOut(FileDescriptor.err) : new Out(FileDescriptor.err);
         initialIn = new BufferedInputStream(fdIn);
         setIn0(initialIn);
         // stdout/err.encoding are set when the VM is associated with the terminal,
@@ -1922,6 +1925,133 @@ public final class System {
             boolean attempted = Blocker.begin();
             try {
                 super.write(b, off, len);
+            } finally {
+                Blocker.end(attempted);
+            }
+        }
+    }
+
+    /**
+     * System.in with the MPSC scheduler. On a BlockingCarrier, a read that
+     * sun.nio.ch.StreamProbe says would not wait is made with no section. The fd's kind
+     * is checked once, at the first such read; a later native dup2 keeps the stale kind.
+     */
+    private static final class MpscIn extends FileInputStream {
+        // 0 until the first read on a BlockingCarrier, then 1 if its reads can be
+        // checked, 2 if not. Racy first reads store the same value
+        private int checks;
+
+        MpscIn(FileDescriptor fd) {
+            super(fd);
+        }
+
+        private boolean readsNow() throws IOException {
+            if (!Blocker.tryNonBlockingFirst()) {
+                return false;
+            }
+            int c = checks;
+            if (c == 0) {
+                checks = c = sun.nio.ch.StreamProbe.checksReads(getFD()) ? 1 : 2;
+            }
+            return c == 1 && sun.nio.ch.StreamProbe.readable(getFD());
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (readsNow()) {
+                return super.read();
+            }
+            boolean attempted = Blocker.begin();
+            try {
+                return super.read();
+            } finally {
+                Blocker.end(attempted);
+            }
+        }
+
+        @Override
+        public int read(byte[] b) throws IOException {
+            if (readsNow()) {
+                return super.read(b);
+            }
+            boolean attempted = Blocker.begin();
+            try {
+                return super.read(b);
+            } finally {
+                Blocker.end(attempted);
+            }
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (readsNow()) {
+                return super.read(b, off, len);
+            }
+            boolean attempted = Blocker.begin();
+            try {
+                return super.read(b, off, len);
+            } finally {
+                Blocker.end(attempted);
+            }
+        }
+    }
+
+    /**
+     * System.out/System.err wrap this output stream with the MPSC scheduler. On a
+     * BlockingCarrier a write is first tried without waiting ({@link NoWaitWrite}).
+     */
+    private static final class MpscOut extends FileOutputStream {
+        private final NoWaitWrite noWait;
+
+        MpscOut(FileDescriptor fd) {
+            super(fd);
+            noWait = new NoWaitWrite(fd, true);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (noWait.recorded()) {
+                noWait.writeRecorded(this, b);
+                return;
+            }
+            int n = noWait.write(b);
+            if (n == NoWaitWrite.PLAIN) {
+                super.write(b);
+                return;
+            }
+            if (n == 1) {
+                return;
+            }
+            boolean attempted = Blocker.begin();
+            try {
+                super.write(b);
+            } finally {
+                Blocker.end(attempted);
+            }
+        }
+
+        @Override
+        public void write(byte[] b) throws IOException {
+            write(b, 0, b.length);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (noWait.recorded()) {
+                noWait.writeRecorded(this, b, off, len);
+                return;
+            }
+            int n = noWait.write(b, off, len);
+            if (n == NoWaitWrite.PLAIN) {
+                super.write(b, off, len);
+                return;
+            }
+            if (n == len && len > 0) {
+                return;
+            }
+            boolean attempted = Blocker.begin();
+            try {
+                super.write(b, off + n, len - n);
             } finally {
                 Blocker.end(attempted);
             }
@@ -2327,6 +2457,14 @@ public final class System {
                 Thread thread = Thread.currentThread();
                 if (thread instanceof BaseVirtualThread vthread) {
                     vthread.parkNanos(nanos);
+                } else {
+                    throw new WrongThreadException();
+                }
+            }
+
+            public boolean tryParkVirtualThread(long nanos) {
+                if (Thread.currentThread() instanceof VirtualThread vthread) {
+                    return vthread.tryPark(nanos);
                 } else {
                     throw new WrongThreadException();
                 }

@@ -25,8 +25,17 @@
 
 package java.lang;
 
+import jdk.internal.access.JavaIOFileInputStreamAccess;
+import jdk.internal.access.JavaIOFileOutputStreamAccess;
+import jdk.internal.access.SharedSecrets;
+import jdk.internal.event.FileReadEvent;
+import jdk.internal.event.FileWriteEvent;
 import jdk.internal.misc.Blocker;
+import jdk.internal.misc.NoWaitWrite;
 import jdk.internal.util.StaticProperty;
+import jdk.internal.vm.MpscScheduler;
+import sun.nio.ch.Net;
+import sun.nio.ch.StreamProbe;
 
 import java.io.*;
 import java.lang.ProcessBuilder.Redirect;
@@ -1118,6 +1127,15 @@ public abstract class Process implements Closeable {
                 Blocker.end(attempted);
             }
         }
+
+        // the reads without a Blocker section, for MpscPipeInputStream
+        final int rawRead() throws IOException {
+            return super.read();
+        }
+
+        final int rawRead(byte[] b, int off, int len) throws IOException {
+            return super.read(b, off, len);
+        }
     }
 
     /**
@@ -1155,6 +1173,256 @@ public abstract class Process implements Closeable {
                 super.write(b, off, len);
             } finally {
                 Blocker.end(attempted);
+            }
+        }
+
+        // the writes without a Blocker section, for MpscPipeOutputStream
+        final void rawWrite(int b) throws IOException {
+            super.write(b);
+        }
+
+        final void rawWrite(byte[] b, int off, int len) throws IOException {
+            super.write(b, off, len);
+        }
+    }
+
+    /**
+     * Returns a pipe input stream: an {@link MpscPipeInputStream} when the MPSC scheduler
+     * is the built-in scheduler, else a {@link PipeInputStream}.
+     */
+    static PipeInputStream newPipeInputStream(FileDescriptor fd) {
+        return MpscScheduler.enabled() ? new MpscPipeInputStream(fd) : new PipeInputStream(fd);
+    }
+
+    /**
+     * Returns a pipe output stream: an {@link MpscPipeOutputStream} when the MPSC
+     * scheduler is the built-in scheduler, else a {@link PipeOutputStream}.
+     */
+    static PipeOutputStream newPipeOutputStream(FileDescriptor fd) {
+        return MpscScheduler.enabled() ? new MpscPipeOutputStream(fd) : new PipeOutputStream(fd);
+    }
+
+    /**
+     * The pipe input stream of the MPSC scheduler. On a carrier with a local poller a read
+     * that would wait parks on the poller ({@link PipeWait}), and records one jdk.FileRead
+     * event for the wait and the read; on another BlockingCarrier a read that would not
+     * wait needs no Blocker section.
+     */
+    static final class MpscPipeInputStream extends PipeInputStream {
+        private static final JavaIOFileInputStreamAccess FIS_ACCESS =
+                SharedSecrets.getJavaIOFileInputStreamAccess();
+
+        private final PipeWait pipeWait = new PipeWait(this::closeFd);
+
+        MpscPipeInputStream(FileDescriptor fd) {
+            super(fd);
+        }
+
+        private boolean readsNow() throws IOException {
+            return Blocker.tryNonBlockingFirst() && StreamProbe.readable(getFD());
+        }
+
+        /** Waits for bytes or the end on the carrier's poller, then reads. */
+        private int readWaiting(byte[] b, int off, int len) throws IOException {
+            Objects.checkFromIndexSize(off, len, b.length);
+            if (len == 0) {
+                return 0;
+            }
+            if (!FIS_ACCESS.traced()) {
+                return waitAndRead(b, off, len);
+            }
+            int n = 0;
+            long start = FileReadEvent.timestamp();
+            try {
+                n = waitAndRead(b, off, len);
+            } finally {
+                FileReadEvent.offer(start, null, n);
+            }
+            return n;
+        }
+
+        private int waitAndRead(byte[] b, int off, int len) throws IOException {
+            FileDescriptor fd = getFD();
+            while (!StreamProbe.readable(fd)) {
+                if (!pipeWait.await(fd, Net.POLLIN)) {
+                    boolean attempted = Blocker.begin();
+                    try {
+                        return FIS_ACCESS.readUntraced(this, b, off, len);
+                    } finally {
+                        Blocker.end(attempted);
+                    }
+                }
+            }
+            return FIS_ACCESS.readUntraced(this, b, off, len);
+        }
+
+        private void closeFd() throws IOException {
+            super.close();
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (pipeWait.close()) {
+                super.close();
+            }
+        }
+
+        // the Buffered wrapper reads only through read(byte[], int, int): this one does
+        // not wait on the poller
+        @Override
+        public int read() throws IOException {
+            if (pipeWait.closing()) {
+                throw new IOException("Stream Closed");
+            }
+            if (readsNow()) {
+                return rawRead();
+            }
+            return super.read();
+        }
+
+        @Override
+        public int read(byte[] b) throws IOException {
+            return read(b, 0, b.length);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (pipeWait.closing()) {
+                throw new IOException("Stream Closed");
+            }
+            if (PipeWait.canWait() && pipeWait.enter()) {
+                try {
+                    return readWaiting(b, off, len);
+                } finally {
+                    pipeWait.exit();
+                }
+            }
+            if (readsNow()) {
+                return rawRead(b, off, len);
+            }
+            return super.read(b, off, len);
+        }
+    }
+
+    /**
+     * The pipe output stream of the MPSC scheduler. On a BlockingCarrier a write is first
+     * tried without waiting ({@link NoWaitWrite}); on a carrier with a local poller the
+     * writer waits for room on a poller ({@link PipeWait}) and tries again, and records
+     * one jdk.FileWrite event for the whole write.
+     */
+    static final class MpscPipeOutputStream extends PipeOutputStream {
+        private static final JavaIOFileOutputStreamAccess FOS_ACCESS =
+                SharedSecrets.getJavaIOFileOutputStreamAccess();
+
+        private final NoWaitWrite noWait;
+        private final PipeWait pipeWait = new PipeWait(this::closeFd);
+
+        MpscPipeOutputStream(FileDescriptor fd) {
+            super(fd);
+            noWait = new NoWaitWrite(fd, false);
+        }
+
+        /**
+         * Writes b[off, off + len) with no-wait attempts, waiting for room on a poller
+         * between them. If the kernel stops taking attempts, or the thread is interrupted,
+         * the rest is written in a Blocker section.
+         */
+        private void writeWaiting(byte[] b, int off, int len) throws IOException {
+            if (!noWait.recorded()) {
+                waitAndWrite(b, off, len);
+                return;
+            }
+            long written = 0;
+            long start = FileWriteEvent.timestamp();
+            try {
+                waitAndWrite(b, off, len);
+                written = len;
+            } finally {
+                FileWriteEvent.offer(start, null, written);
+            }
+        }
+
+        private void waitAndWrite(byte[] b, int off, int len) throws IOException {
+            FileDescriptor fd = getFD();
+            int done = 0;
+            while (done < len) {
+                int n = noWait.write(b, off + done, len - done);
+                if (n == NoWaitWrite.PLAIN) {
+                    FOS_ACCESS.writeUntraced(this, b, off + done, len - done);
+                    return;
+                }
+                done += n;
+                if (done < len && (!noWait.attempts() || !pipeWait.await(fd, Net.POLLOUT))) {
+                    boolean attempted = Blocker.begin();
+                    try {
+                        FOS_ACCESS.writeUntraced(this, b, off + done, len - done);
+                    } finally {
+                        Blocker.end(attempted);
+                    }
+                    return;
+                }
+            }
+        }
+
+        private void closeFd() throws IOException {
+            super.close();
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (pipeWait.close()) {
+                super.close();
+            }
+        }
+
+        // the Buffered wrapper writes only through write(byte[], int, int): this one does
+        // not wait on the poller
+        @Override
+        public void write(int b) throws IOException {
+            if (pipeWait.closing()) {
+                throw new IOException("Stream Closed");
+            }
+            if (noWait.recorded()) {
+                noWait.writeRecorded(this, b);
+                return;
+            }
+            int n = noWait.write(b);
+            if (n == NoWaitWrite.PLAIN) {
+                rawWrite(b);
+            } else if (n != 1) {
+                super.write(b);
+            }
+        }
+
+        @Override
+        public void write(byte[] b) throws IOException {
+            write(b, 0, b.length);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (pipeWait.closing()) {
+                throw new IOException("Stream Closed");
+            }
+            if (b != null && len > 0 && noWait.attempts()
+                    && PipeWait.canWait() && pipeWait.enter()) {
+                try {
+                    Objects.checkFromIndexSize(off, len, b.length);
+                    writeWaiting(b, off, len);
+                    return;
+                } finally {
+                    pipeWait.exit();
+                }
+            }
+            if (noWait.recorded()) {
+                noWait.writeRecorded(this, b, off, len);
+                return;
+            }
+            int n = noWait.write(b, off, len);
+            if (n == NoWaitWrite.PLAIN) {
+                rawWrite(b, off, len);
+            } else if (n != len || len == 0) {
+                super.write(b, off + n, len - n);
             }
         }
     }

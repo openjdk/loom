@@ -84,6 +84,8 @@ public class SharedSecrets {
     @Stable private static JavaLangReflectAccess javaLangReflectAccess;
     @Stable private static JavaIOAccess javaIOAccess;
     @Stable private static JavaIOFileDescriptorAccess javaIOFileDescriptorAccess;
+    @Stable private static JavaIOFileInputStreamAccess javaIOFileInputStreamAccess;
+    @Stable private static JavaIOFileOutputStreamAccess javaIOFileOutputStreamAccess;
     @Stable private static JavaIORandomAccessFileAccess javaIORandomAccessFileAccess;
     @Stable private static JavaObjectInputStreamReadString javaObjectInputStreamReadString;
     @Stable private static JavaObjectInputStreamAccess javaObjectInputStreamAccess;
@@ -306,6 +308,36 @@ public class SharedSecrets {
         if (access == null) {
             ensureClassInitialized(FileDescriptor.class);
             access = javaIOFileDescriptorAccess;
+        }
+        return access;
+    }
+
+    public static void setJavaIOFileInputStreamAccess(JavaIOFileInputStreamAccess jiofisa) {
+        javaIOFileInputStreamAccess = jiofisa;
+    }
+
+    public static JavaIOFileInputStreamAccess getJavaIOFileInputStreamAccess() {
+        var access = javaIOFileInputStreamAccess;
+        if (access == null) {
+            try {
+                Class.forName("java.io.FileInputStream$Access", true, null);
+                access = javaIOFileInputStreamAccess;
+            } catch (ClassNotFoundException e) {}
+        }
+        return access;
+    }
+
+    public static void setJavaIOFileOutputStreamAccess(JavaIOFileOutputStreamAccess jiofosa) {
+        javaIOFileOutputStreamAccess = jiofosa;
+    }
+
+    public static JavaIOFileOutputStreamAccess getJavaIOFileOutputStreamAccess() {
+        var access = javaIOFileOutputStreamAccess;
+        if (access == null) {
+            try {
+                Class.forName("java.io.FileOutputStream$Access", true, null);
+                access = javaIOFileOutputStreamAccess;
+            } catch (ClassNotFoundException e) {}
         }
         return access;
     }

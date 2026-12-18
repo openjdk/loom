@@ -565,7 +565,7 @@ public class RandomAccessFile implements DataOutput, DataInput, Closeable {
     }
 
     private void implWrite(int b) throws IOException {
-        boolean attempted = Blocker.begin(sync);
+        boolean attempted = beginWrite();
         try {
             write0(b);
         } finally {
@@ -603,12 +603,17 @@ public class RandomAccessFile implements DataOutput, DataInput, Closeable {
     }
 
     private void implWriteBytes(byte[] b, int off, int len) throws IOException {
-        boolean attempted = Blocker.begin(sync);
+        boolean attempted = beginWrite();
         try {
             writeBytes0(b, off, len);
         } finally {
             Blocker.end(attempted);
         }
+    }
+
+    // a method of its own, so that implWriteBytes stays small enough to inline
+    private boolean beginWrite() {
+        return Blocker.beginDiskIO(fd, sync);
     }
 
     private void traceImplWriteBytes(byte b[], int off, int len) throws IOException {

@@ -250,7 +250,7 @@ public class FileChannelImpl
                 if (!isOpen())
                     return 0;
                 do {
-                    boolean attempted = Blocker.begin(direct);
+                    boolean attempted = Blocker.beginDiskIO(fd, direct);
                     try {
                         n = IOUtil.read(fd, dst, -1, direct, alignment, nd);
                     } finally {
@@ -303,7 +303,7 @@ public class FileChannelImpl
                 if (!isOpen())
                     return 0;
                 do {
-                    boolean attempted = Blocker.begin(direct);
+                    boolean attempted = Blocker.beginDiskIO(fd, direct);
                     try {
                         n = IOUtil.read(fd, dsts, offset, length, direct, alignment, nd);
                     } finally {
@@ -354,7 +354,7 @@ public class FileChannelImpl
                 if (!isOpen())
                     return 0;
                 do {
-                    boolean attempted = Blocker.begin(sync || direct);
+                    boolean attempted = Blocker.beginDiskIO(fd, sync || direct);
                     try {
                         n = IOUtil.write(fd, src, -1, direct, alignment, nd);
                     } finally {
@@ -406,7 +406,7 @@ public class FileChannelImpl
                 if (!isOpen())
                     return 0;
                 do {
-                    boolean attempted = Blocker.begin(sync || direct);
+                    boolean attempted = Blocker.beginDiskIO(fd, sync || direct);
                     try {
                         n = IOUtil.write(fd, srcs, offset, length, direct, alignment, nd);
                     } finally {
@@ -619,7 +619,7 @@ public class FileChannelImpl
             if (!isOpen())
                 return;
             do {
-                boolean attempted = Blocker.begin();
+                boolean attempted = Blocker.beginDiskIO(fd, true);
                 try {
                     rv = nd.force(fd, metaData);
                 } finally {
@@ -1197,7 +1197,7 @@ public class FileChannelImpl
             if (!isOpen())
                 return -1;
             do {
-                boolean attempted = Blocker.begin(direct);
+                boolean attempted = Blocker.beginDiskIO(fd, direct);
                 try {
                     n = IOUtil.read(fd, dst, position, direct, alignment, nd);
                 } finally {
@@ -1260,7 +1260,7 @@ public class FileChannelImpl
             if (!isOpen())
                 return -1;
             do {
-                boolean attempted = Blocker.begin(sync || direct);
+                boolean attempted = Blocker.beginDiskIO(fd, sync || direct);
                 try {
                     n = IOUtil.write(fd, src, position, direct, alignment, nd);
                 } finally {
@@ -1691,14 +1691,33 @@ public class FileChannelImpl
             if (!isOpen())
                 return null;
             int n;
-            do {
-                boolean attempted = Blocker.begin();
-                try {
-                    n = nd.lock(fd, true, position, size, shared);
-                } finally {
-                    Blocker.end(attempted);
+            if (Blocker.tryNonBlockingFirst()) {
+                // on a BlockingCarrier a free lock is taken without a section; a section
+                // may begin only once another thread resumes the thread, so the channel
+                // is checked open inside it
+                n = nd.lock(fd, false, position, size, shared);
+                if (n != FileDispatcher.LOCKED && n != FileDispatcher.RET_EX_LOCK) {
+                    do {
+                        boolean attempted = Blocker.begin();
+                        try {
+                            if (!isOpen())
+                                return null;
+                            n = nd.lock(fd, true, position, size, shared);
+                        } finally {
+                            Blocker.end(attempted);
+                        }
+                    } while ((n == FileDispatcher.INTERRUPTED) && isOpen());
                 }
-            } while ((n == FileDispatcher.INTERRUPTED) && isOpen());
+            } else {
+                do {
+                    boolean attempted = Blocker.begin();
+                    try {
+                        n = nd.lock(fd, true, position, size, shared);
+                    } finally {
+                        Blocker.end(attempted);
+                    }
+                } while ((n == FileDispatcher.INTERRUPTED) && isOpen());
+            }
             if (isOpen()) {
                 if (n == FileDispatcher.RET_EX_LOCK) {
                     assert shared;

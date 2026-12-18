@@ -27,6 +27,8 @@ package java.io;
 
 import java.nio.channels.FileChannel;
 import java.util.Arrays;
+import jdk.internal.access.JavaIOFileInputStreamAccess;
+import jdk.internal.access.SharedSecrets;
 import jdk.internal.util.ArraysSupport;
 import jdk.internal.event.FileReadEvent;
 import jdk.internal.vm.annotation.Stable;
@@ -590,5 +592,24 @@ public class FileInputStream extends InputStream
 
     static {
         initIDs();
+    }
+
+    /**
+     * The JavaIOFileInputStreamAccess, registered when SharedSecrets first asks for it.
+     */
+    static final class Access implements JavaIOFileInputStreamAccess {
+        static {
+            SharedSecrets.setJavaIOFileInputStreamAccess(new Access());
+        }
+
+        @Override
+        public boolean traced() {
+            return jfrTracing && FileReadEvent.enabled();
+        }
+
+        @Override
+        public int readUntraced(FileInputStream in, byte[] b, int off, int len) throws IOException {
+            return in.readBytes(b, off, len);
+        }
     }
 }

@@ -71,6 +71,7 @@ import jdk.test.lib.thread.VThreadScheduler;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -192,7 +193,14 @@ class SynchronizedNative {
         if (Thread.currentThread().isVirtual()) {
             parallism++;
         }
-        int previousParallelism = VThreadRunner.ensureParallelism(parallism);
+        int previousParallelism;
+        try {
+            previousParallelism = VThreadRunner.ensureParallelism(parallism);
+        } catch (UnsupportedOperationException e) {
+            // a scheduler whose parallelism is fixed, and too low for this case
+            Assumptions.abort("needs parallelism " + parallism + ": " + e);
+            return;
+        }
         try {
             int nthreads = nPlatformThreads + nVirtualThreads;
             var phaser = new Phaser(nthreads + 1);
@@ -225,8 +233,10 @@ class SynchronizedNative {
                 }
             }
         } finally {
-            // reset parallelism
-            VThreadRunner.setParallelism(previousParallelism);
+            // reset parallelism, if ensureParallelism changed it
+            if (previousParallelism < parallism) {
+                VThreadRunner.setParallelism(previousParallelism);
+            }
         }
     }
 

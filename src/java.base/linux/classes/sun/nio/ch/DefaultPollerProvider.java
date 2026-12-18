@@ -26,6 +26,7 @@ package sun.nio.ch;
 
 import java.io.IOException;
 import jdk.internal.vm.ContinuationSupport;
+import jdk.internal.vm.MpscScheduler;
 
 /**
  * Default PollerProvider for Linux.
@@ -37,7 +38,7 @@ class DefaultPollerProvider extends PollerProvider {
 
     DefaultPollerProvider() {
         var mode = ContinuationSupport.isSupported()
-                ? Poller.Mode.VTHREAD_POLLERS
+                ? (MpscScheduler.enabled() ? Poller.Mode.CARRIER_LOCAL_POLLER : Poller.Mode.VTHREAD_POLLERS)
                 : Poller.Mode.SYSTEM_THREADS;
         this(mode);
     }
@@ -65,5 +66,15 @@ class DefaultPollerProvider extends PollerProvider {
     @Override
     Poller masterPoller() throws IOException {
         return new EPollPoller(true, false, true);
+    }
+
+    @Override
+    boolean supportsLocalPoller() {
+        return true;
+    }
+
+    @Override
+    LocalPoller localPoller() throws IOException {
+        return new CarrierLocalPoller();
     }
 }
